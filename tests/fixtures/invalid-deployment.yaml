@@ -1,0 +1,19 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: broken-svc
+  namespace: example
+spec:
+  replicas: "not-a-number"
+  selector:
+    matchLabels:
+      app: broken-svc
+  template:
+    metadata:
+      labels:
+        app: broken-svc
+    spec:
+      containers:
+        - name: broken-svc
+          image: example/broken-svc:latest
+          unknownField: this-should-fail-strict

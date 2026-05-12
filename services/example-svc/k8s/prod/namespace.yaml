@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: example-svc
+  labels:
+    env: prod
+    managed-by: k8s-deploy-pipeline

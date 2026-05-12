@@ -1,0 +1,430 @@
+image: atlassian/default-image:4
+
+# ── Global definitions ────────────────────────────────────────────────────────
+definitions:
+  # ── Step images ─────────────────────────────────────────────────────────────
+  images:
+    deploy: &deploy-image
+      name: amazon/aws-cli:2.15.0
+      # We install kubectl + kubeval on top at runtime; cached via pipeline caches.
+
+  # ── Re-usable caches ─────────────────────────────────────────────────────────
+  caches:
+    kubeval: ~/.kubeval
+    kubectl: /usr/local/bin/kubectl-cache
+
+  # ── Re-usable step templates ─────────────────────────────────────────────────
+  steps:
+    - step: &bootstrap
+        name: Bootstrap tools
+        script:
+          - |
+            set -euo pipefail
+            # kubeval
+            if [[ ! -f "${HOME}/.kubeval/kubeval" ]]; then
+              mkdir -p "${HOME}/.kubeval"
+              curl -sSL https://github.com/instrumenta/kubeval/releases/download/v0.16.1/kubeval-linux-amd64.tar.gz \
+                | tar -xz -C "${HOME}/.kubeval"
+            fi
+            export PATH="${HOME}/.kubeval:${PATH}"
+            kubeval --version
+
+            # kubectl
+            KUBECTL_VERSION="v1.28.4"
+            if [[ ! -x /usr/local/bin/kubectl ]]; then
+              curl -sSL "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" \
+                -o /usr/local/bin/kubectl
+              chmod +x /usr/local/bin/kubectl
+            fi
+            kubectl version --client
+
+    - step: &assume-role
+        # OIDC → AWS STS AssumeRoleWithWebIdentity
+        # Sets AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN as env vars
+        # written to oidc-env.sh artifact.
+        name: Assume AWS IAM Role (OIDC)
+        oidc: true
+        script:
+          - |
+            set -euo pipefail
+            ROLE_ARN="${AWS_ROLE_ARN:?AWS_ROLE_ARN must be set}"
+            REGION="${AWS_REGION:-us-east-1}"
+            CREDS=$(aws sts assume-role-with-web-identity \
+              --role-arn "${ROLE_ARN}" \
+              --role-session-name "bitbucket-${BITBUCKET_BUILD_NUMBER}" \
+              --web-identity-token "${BITBUCKET_STEP_OIDC_TOKEN}" \
+              --region "${REGION}" \
+              --query 'Credentials' \
+              --output json)
+            cat > oidc-env.sh <<EOF
+            export AWS_ACCESS_KEY_ID="$(echo "${CREDS}" | python3 -c "import sys,json;print(json.load(sys.stdin)['AccessKeyId'])")"
+            export AWS_SECRET_ACCESS_KEY="$(echo "${CREDS}" | python3 -c "import sys,json;print(json.load(sys.stdin)['SecretAccessKey'])")"
+            export AWS_SESSION_TOKEN="$(echo "${CREDS}" | python3 -c "import sys,json;print(json.load(sys.stdin)['SessionToken'])")"
+            export AWS_REGION="${REGION}"
+            EOF
+            echo "IAM role assumed: ${ROLE_ARN}"
+        artifacts:
+          - oidc-env.sh
+
+    - step: &configure-kubeconfig
+        name: Configure kubeconfig
+        script:
+          - source oidc-env.sh
+          - |
+            aws eks update-kubeconfig \
+              --name "${EKS_CLUSTER_NAME:?}" \
+              --region "${AWS_REGION:-us-east-1}" \
+              --kubeconfig kubeconfig.yaml
+        artifacts:
+          - kubeconfig.yaml
+
+    - step: &diff-step
+        name: Detect changed manifests
+        script:
+          - source oidc-env.sh
+          - export KUBECONFIG="kubeconfig.yaml"
+          - |
+            export DEPLOY_ENV STATE_BUCKET
+            bash scripts/diff-manifests.sh
+          - |
+            COUNT=$(wc -l < changed.txt | tr -d ' ')
+            echo "Changed manifests: ${COUNT}"
+            if [[ "${COUNT}" -eq 0 ]]; then
+              echo "NO_CHANGES=true" > pipeline-flags.txt
+            else
+              echo "NO_CHANGES=false" > pipeline-flags.txt
+            fi
+        artifacts:
+          - changed.txt
+          - current-sha.txt
+          - previous-sha.txt
+          - pipeline-flags.txt
+
+    - step: &validate-step
+        name: Validate manifests
+        caches:
+          - kubeval
+        script:
+          - source oidc-env.sh
+          - export KUBECONFIG="kubeconfig.yaml"
+          - |
+            if grep -q "NO_CHANGES=true" pipeline-flags.txt 2>/dev/null; then
+              echo "No changes — skipping validation."
+              exit 0
+            fi
+          - export PATH="${HOME}/.kubeval:${PATH}"
+          - |
+            export DEPLOY_ENV
+            bash scripts/validate.sh
+
+    - step: &plan-step
+        name: Plan (diff summary)
+        script:
+          - |
+            if grep -q "NO_CHANGES=true" pipeline-flags.txt 2>/dev/null; then
+              echo "No changes detected — nothing to deploy."
+              exit 0
+            fi
+            echo "=== MANIFESTS TO BE APPLIED ==="
+            cat changed.txt
+            echo ""
+            echo "Current SHA  : $(cat current-sha.txt)"
+            echo "Previous SHA : $(cat previous-sha.txt)"
+
+    - step: &deploy-step
+        name: Deploy to cluster
+        caches:
+          - kubeval
+        max-time: 15
+        script:
+          - source oidc-env.sh
+          - export KUBECONFIG="kubeconfig.yaml"
+          - |
+            if grep -q "NO_CHANGES=true" pipeline-flags.txt 2>/dev/null; then
+              echo "No changes — skipping deploy."
+              exit 0
+            fi
+          - |
+            export DEPLOY_ENV STATE_BUCKET
+            bash scripts/deploy.sh
+        artifacts:
+          - applied-workloads.txt
+
+    - step: &verify-step
+        name: Verify rollout
+        script:
+          - source oidc-env.sh
+          - export KUBECONFIG="kubeconfig.yaml"
+          - |
+            if grep -q "NO_CHANGES=true" pipeline-flags.txt 2>/dev/null; then
+              echo "No changes — skipping verify."
+              exit 0
+            fi
+            if [[ ! -s applied-workloads.txt ]]; then
+              echo "No rollable workloads were applied."
+              exit 0
+            fi
+            FAILED=0
+            while IFS='/' read -r namespace kind name; do
+              echo "Verifying ${kind}/${name} in ${namespace}…"
+              kubectl rollout status "${kind}/${name}" -n "${namespace}" --timeout=3m || FAILED=1
+            done < applied-workloads.txt
+            exit ${FAILED}
+
+    - step: &run-tests
+        name: Run bats tests
+        image: bats/bats:1.10.0
+        script:
+          - bats tests/
+
+# ── Pipelines ─────────────────────────────────────────────────────────────────
+pipelines:
+
+  # ── PR / feature branch: run tests only ────────────────────────────────────
+  pull-requests:
+    '**':
+      - step:
+          <<: *run-tests
+          name: Test suite (PR)
+
+  branches:
+    # ── Staging deploy on merge to main ──────────────────────────────────────
+    main:
+      - step:
+          <<: *run-tests
+          name: Test suite
+
+      - step:
+          <<: *assume-role
+          name: Assume staging IAM role
+          script:
+            - source /dev/stdin <<'SCRIPT'
+              set -euo pipefail
+              ROLE_ARN="${AWS_ROLE_ARN_STAGING:?AWS_ROLE_ARN_STAGING must be set}"
+              REGION="${AWS_REGION:-us-east-1}"
+              CREDS=$(aws sts assume-role-with-web-identity \
+                --role-arn "${ROLE_ARN}" \
+                --role-session-name "bitbucket-staging-${BITBUCKET_BUILD_NUMBER}" \
+                --web-identity-token "${BITBUCKET_STEP_OIDC_TOKEN}" \
+                --region "${REGION}" \
+                --query 'Credentials' --output json)
+              printf 'export AWS_ACCESS_KEY_ID="%s"\nexport AWS_SECRET_ACCESS_KEY="%s"\nexport AWS_SESSION_TOKEN="%s"\nexport AWS_REGION="%s"\n' \
+                "$(echo "${CREDS}" | python3 -c "import sys,json;print(json.load(sys.stdin)['AccessKeyId'])")" \
+                "$(echo "${CREDS}" | python3 -c "import sys,json;print(json.load(sys.stdin)['SecretAccessKey'])")" \
+                "$(echo "${CREDS}" | python3 -c "import sys,json;print(json.load(sys.stdin)['SessionToken'])")" \
+                "${REGION}" > oidc-env.sh
+              echo "Assumed staging role: ${ROLE_ARN}"
+              SCRIPT
+          oidc: true
+          artifacts:
+            - oidc-env.sh
+
+      - step:
+          name: Configure kubeconfig (staging)
+          script:
+            - source oidc-env.sh
+            - |
+              aws eks update-kubeconfig \
+                --name "${EKS_CLUSTER_STAGING:?}" \
+                --region "${AWS_REGION:-us-east-1}" \
+                --kubeconfig kubeconfig.yaml
+          artifacts:
+            - kubeconfig.yaml
+
+      - step:
+          <<: *diff-step
+          name: Detect changes (staging)
+          script:
+            - source oidc-env.sh
+            - export KUBECONFIG="kubeconfig.yaml"
+            - export DEPLOY_ENV="staging" STATE_BUCKET
+            - bash scripts/diff-manifests.sh
+            - |
+              COUNT=$(wc -l < changed.txt | tr -d ' ')
+              [[ "${COUNT}" -eq 0 ]] && echo "NO_CHANGES=true" || echo "NO_CHANGES=false" > pipeline-flags.txt
+
+      - step:
+          <<: *validate-step
+          name: Validate (staging)
+          script:
+            - source oidc-env.sh
+            - export KUBECONFIG="kubeconfig.yaml"
+            - |
+              grep -q "NO_CHANGES=true" pipeline-flags.txt 2>/dev/null && exit 0 || true
+            - export DEPLOY_ENV="staging"
+            - bash scripts/validate.sh
+
+      - step:
+          <<: *plan-step
+          name: Plan (staging)
+
+      - step:
+          <<: *deploy-step
+          name: Deploy to staging
+          script:
+            - source oidc-env.sh
+            - export KUBECONFIG="kubeconfig.yaml"
+            - |
+              grep -q "NO_CHANGES=true" pipeline-flags.txt 2>/dev/null && exit 0 || true
+            - export DEPLOY_ENV="staging" STATE_BUCKET
+            - bash scripts/deploy.sh
+
+      - step:
+          <<: *verify-step
+          name: Verify staging rollout
+
+    # ── Production deploy on merge to release ────────────────────────────────
+    release:
+      - step:
+          <<: *run-tests
+          name: Test suite
+
+      - step:
+          name: Assume prod IAM role
+          oidc: true
+          script:
+            - |
+              set -euo pipefail
+              ROLE_ARN="${AWS_ROLE_ARN_PROD:?AWS_ROLE_ARN_PROD must be set}"
+              REGION="${AWS_REGION:-us-east-1}"
+              CREDS=$(aws sts assume-role-with-web-identity \
+                --role-arn "${ROLE_ARN}" \
+                --role-session-name "bitbucket-prod-${BITBUCKET_BUILD_NUMBER}" \
+                --web-identity-token "${BITBUCKET_STEP_OIDC_TOKEN}" \
+                --region "${REGION}" \
+                --query 'Credentials' --output json)
+              printf 'export AWS_ACCESS_KEY_ID="%s"\nexport AWS_SECRET_ACCESS_KEY="%s"\nexport AWS_SESSION_TOKEN="%s"\nexport AWS_REGION="%s"\n' \
+                "$(echo "${CREDS}" | python3 -c "import sys,json;print(json.load(sys.stdin)['AccessKeyId'])")" \
+                "$(echo "${CREDS}" | python3 -c "import sys,json;print(json.load(sys.stdin)['SecretAccessKey'])")" \
+                "$(echo "${CREDS}" | python3 -c "import sys,json;print(json.load(sys.stdin)['SessionToken'])")" \
+                "${REGION}" > oidc-env.sh
+          artifacts:
+            - oidc-env.sh
+
+      - step:
+          name: Configure kubeconfig (prod)
+          script:
+            - source oidc-env.sh
+            - |
+              aws eks update-kubeconfig \
+                --name "${EKS_CLUSTER_PROD:?}" \
+                --region "${AWS_REGION:-us-east-1}" \
+                --kubeconfig kubeconfig.yaml
+          artifacts:
+            - kubeconfig.yaml
+
+      - step:
+          <<: *diff-step
+          name: Detect changes (prod)
+          script:
+            - source oidc-env.sh
+            - export KUBECONFIG="kubeconfig.yaml"
+            - export DEPLOY_ENV="prod" STATE_BUCKET
+            - bash scripts/diff-manifests.sh
+            - |
+              COUNT=$(wc -l < changed.txt | tr -d ' ')
+              [[ "${COUNT}" -eq 0 ]] && echo "NO_CHANGES=true" || echo "NO_CHANGES=false" > pipeline-flags.txt
+
+      - step:
+          <<: *validate-step
+          name: Validate (prod)
+          script:
+            - source oidc-env.sh
+            - export KUBECONFIG="kubeconfig.yaml"
+            - |
+              grep -q "NO_CHANGES=true" pipeline-flags.txt 2>/dev/null && exit 0 || true
+            - export DEPLOY_ENV="prod"
+            - bash scripts/validate.sh
+
+      - step:
+          <<: *plan-step
+          name: Plan (prod)
+
+      - step:
+          name: "MANUAL APPROVAL GATE — prod deploy"
+          trigger: manual
+          script:
+            - echo "Proceeding with production deployment. Approved by ${BITBUCKET_STEP_TRIGGERER_UUID:-unknown}."
+
+      - step:
+          <<: *deploy-step
+          name: Deploy to prod
+          script:
+            - source oidc-env.sh
+            - export KUBECONFIG="kubeconfig.yaml"
+            - |
+              grep -q "NO_CHANGES=true" pipeline-flags.txt 2>/dev/null && exit 0 || true
+            - export DEPLOY_ENV="prod" STATE_BUCKET
+            - bash scripts/deploy.sh
+
+      - step:
+          <<: *verify-step
+          name: Verify prod rollout
+
+  # ── Custom pipelines ──────────────────────────────────────────────────────
+  custom:
+    # Emergency rollback to a specific SHA
+    emergency-rollback:
+      - variables:
+          - name: TARGET_SHA
+            description: "The git commit SHA to roll back to"
+          - name: TARGET_ENV
+            description: "Environment to roll back (staging | prod)"
+            default: staging
+
+      - step:
+          name: Assume IAM role for rollback
+          oidc: true
+          script:
+            - |
+              set -euo pipefail
+              if [[ "${TARGET_ENV}" == "prod" ]]; then
+                ROLE_ARN="${AWS_ROLE_ARN_PROD:?}"
+                CLUSTER="${EKS_CLUSTER_PROD:?}"
+              else
+                ROLE_ARN="${AWS_ROLE_ARN_STAGING:?}"
+                CLUSTER="${EKS_CLUSTER_STAGING:?}"
+              fi
+              REGION="${AWS_REGION:-us-east-1}"
+              CREDS=$(aws sts assume-role-with-web-identity \
+                --role-arn "${ROLE_ARN}" \
+                --role-session-name "bitbucket-rollback-${BITBUCKET_BUILD_NUMBER}" \
+                --web-identity-token "${BITBUCKET_STEP_OIDC_TOKEN}" \
+                --region "${REGION}" \
+                --query 'Credentials' --output json)
+              printf 'export AWS_ACCESS_KEY_ID="%s"\nexport AWS_SECRET_ACCESS_KEY="%s"\nexport AWS_SESSION_TOKEN="%s"\nexport AWS_REGION="%s"\nexport EKS_CLUSTER_NAME="%s"\n' \
+                "$(echo "${CREDS}" | python3 -c "import sys,json;print(json.load(sys.stdin)['AccessKeyId'])")" \
+                "$(echo "${CREDS}" | python3 -c "import sys,json;print(json.load(sys.stdin)['SecretAccessKey'])")" \
+                "$(echo "${CREDS}" | python3 -c "import sys,json;print(json.load(sys.stdin)['SessionToken'])")" \
+                "${REGION}" "${CLUSTER}" > oidc-env.sh
+          artifacts:
+            - oidc-env.sh
+
+      - step:
+          name: Manual approval — emergency rollback
+          trigger: manual
+          script:
+            - echo "Emergency rollback to ${TARGET_SHA} on ${TARGET_ENV} approved."
+
+      - step:
+          name: Execute rollback
+          script:
+            - source oidc-env.sh
+            - |
+              aws eks update-kubeconfig \
+                --name "${EKS_CLUSTER_NAME}" \
+                --region "${AWS_REGION}" \
+                --kubeconfig kubeconfig.yaml
+            - export KUBECONFIG="kubeconfig.yaml"
+            - |
+              export DEPLOY_ENV="${TARGET_ENV}"
+              export TARGET_SHA="${TARGET_SHA}"
+              export ROLLBACK_MODE="manual"
+              export STATE_BUCKET
+              bash scripts/rollback.sh
+
+    # Run tests on demand
+    run-tests:
+      - step:
+          <<: *run-tests
+          name: Run bats tests (manual)

@@ -1,0 +1,18 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: svc-beta
+  namespace: beta
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: svc-beta
+  template:
+    metadata:
+      labels:
+        app: svc-beta
+    spec:
+      containers:
+        - name: svc-beta
+          image: example/svc-beta:v2.1.0

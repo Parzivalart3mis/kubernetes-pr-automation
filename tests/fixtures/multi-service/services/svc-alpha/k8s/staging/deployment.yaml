@@ -1,0 +1,18 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: svc-alpha
+  namespace: alpha
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: svc-alpha
+  template:
+    metadata:
+      labels:
+        app: svc-alpha
+    spec:
+      containers:
+        - name: svc-alpha
+          image: example/svc-alpha:v1.0.0

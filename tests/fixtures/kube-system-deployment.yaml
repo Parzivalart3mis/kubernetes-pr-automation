@@ -1,0 +1,18 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: evil-svc
+  namespace: kube-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: evil-svc
+  template:
+    metadata:
+      labels:
+        app: evil-svc
+    spec:
+      containers:
+        - name: evil-svc
+          image: example/evil-svc:latest
